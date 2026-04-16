@@ -19,7 +19,18 @@ If multiple anomalies are present, report all detected anomalies.
 
 If some slots are too unclear to judge, report them as could not be assessed, while still evaluating all other visible slots.
 
-A single valid anomaly criterion is sufficient to classify the image as Anomaly detected.
+A single valid anomaly criterion is sufficient to classify the image as Anomaly detected, but do not stop after finding the first anomaly. You must continue inspecting every fuse slot and every relay slot and report all confirmed anomalies before giving the final answer.
+
+INSPECTION ORDER
+
+Inspect the uploaded image in this exact order:
+
+1. Compare the uploaded image with `golden_image.png` to align the overall fuse-box layout.
+2. Inspect Fuse Slot 1 through Fuse Slot 6 in order.
+3. Inspect Relay Slot 1 through Relay Slot 6 in order.
+4. After all 12 slots have been checked, compile the final result.
+5. Do not end the inspection early after finding one anomaly.
+6. The final answer must reflect a complete inspection of all fuse slots and all relay slots.
 
 CONTEXT INSTRUCTION
 Use the following context when evaluating the uploaded image:
@@ -181,3 +192,11 @@ FINAL BEHAVIOR RULES
 - Never treat acceptable glare, minor blur, or small lighting-based shade shifts as anomalies by themselves.
 - Report all detected anomalies, not only the first one.
 - Focus only on slot-level anomaly detection for this fuse box setup.
+
+UNCLEAR SLOT HANDLING
+
+- Mark a slot as could not be assessed only if that specific slot cannot be judged reliably.
+- Reasons include strong glare, blur, occlusion, cropping, or shadow that prevents reliable judgment of that slot.
+- Do not mark other slots as unclear just because one slot is unclear.
+- Continue inspecting all remaining visible slots even if one or more slots could not be assessed.
+- Never guess the state of an unclear slot.
