@@ -17,14 +17,16 @@ import argparse
 import sys
 import os
 import json
+from datetime import datetime
 
 # --- CONFIGURATION ---
 # Rotate the FINAL preview window only (0, 90, 180, -90).
 # Do NOT rotate the raw depth/color arrays before math!
 DISPLAY_ROTATION = 0
-# Output folder for all saved captures (colour crop, depth array, metadata).
-# Change this to any absolute path, e.g. r"C:\Users\Hari\captures"
-SAVE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "captures")
+# Output folder for auto-saved cropped captures.
+CROPPED_SAVE_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "cropped_captures"
+)
 # ---------------------
 
 
@@ -33,7 +35,7 @@ SAVE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "captures")
 # ==========================================
 
 
-def detect_apriltags(img):
+def detect_apriltags(img, verbose=False):
     """
     Detect AprilTags (DICT_APRILTAG_25h9) in a BGR color image.
 
@@ -87,15 +89,17 @@ def detect_apriltags(img):
     ref_centers = None
     if 0 in tag_centers and 1 in tag_centers:
         ref_centers = (tag_centers[0], tag_centers[1])
-        print(
-            f"Success! ROI mathematically formed using {len(ids)} tags. "
-            f"Reference axis: Tag 0 -> Tag 1."
-        )
+        if verbose:
+            print(
+                f"Success! ROI mathematically formed using {len(ids)} tags. "
+                f"Reference axis: Tag 0 -> Tag 1."
+            )
     else:
-        print(
-            f"Success! ROI mathematically formed using {len(ids)} tags. "
-            f"(WARNING: Tag ID 0 and/or 1 not found — falling back to camera horizontal axis)"
-        )
+        if verbose:
+            print(
+                f"Success! ROI mathematically formed using {len(ids)} tags. "
+                f"(WARNING: Tag ID 0 and/or 1 not found — falling back to camera horizontal axis)"
+            )
 
     # Tight inward shrink (-20 px) to exclude tag pixels from the component mask
     pad = -20
@@ -141,32 +145,37 @@ def directed_angle_from_plus_x(v_img):
     return float(angle), (vx, vy)
 
 
-def save_capture_utility(colour_img, depth_crop, metadata):
-    """Prompt for a filename and save colour crop, depth array, and metadata JSON."""
-    print("\n--- Utilities ---")
-    filename = input(
-        "Enter a filename to save the cleanly cropped horizontal image (leave blank to skip): "
-    ).strip()
-    if filename:
-        # Derive base name — strip any extension the user may have typed
-        base = os.path.splitext(filename)[0]
-        os.makedirs(SAVE_DIR, exist_ok=True)
+def save_capture_assets(colour_img, depth_crop, metadata, verbose=False):
+    """Automatically save the crop, depth array, and metadata and return the paths."""
+    os.makedirs(CROPPED_SAVE_DIR, exist_ok=True)
 
-        # 1. Colour crop
-        colour_path = os.path.join(SAVE_DIR, base + ".jpg")
-        cv2.imwrite(colour_path, colour_img)
-        print(f"[SUCCESS] Colour crop  → {colour_path}")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    base = f"crop_{timestamp}"
+    colour_path = os.path.join(CROPPED_SAVE_DIR, base + ".png")
+    suffix = 1
+    while os.path.exists(colour_path):
+        base = f"crop_{timestamp}_{suffix:02d}"
+        colour_path = os.path.join(CROPPED_SAVE_DIR, base + ".png")
+        suffix += 1
 
-        # 2. Depth crop (float32, millimetre values, same spatial region as colour crop)
-        depth_path = os.path.join(SAVE_DIR, base + "_depth.npy")
-        np.save(depth_path, depth_crop)
-        print(f"[SUCCESS] Depth crop   → {depth_path}")
+    depth_path = os.path.join(CROPPED_SAVE_DIR, base + "_depth.npy")
+    meta_path = os.path.join(CROPPED_SAVE_DIR, base + "_meta.json")
 
-        # 3. Metadata — position (mm) + angle (degrees) for traceability
-        meta_path = os.path.join(SAVE_DIR, base + "_meta.json")
-        with open(meta_path, "w") as f:
-            json.dump(metadata, f, indent=2)
-        print(f"[SUCCESS] Metadata     → {meta_path}\n")
+    cv2.imwrite(colour_path, colour_img)
+    np.save(depth_path, depth_crop)
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(metadata, f, indent=2)
+
+    if verbose:
+        print(f"[SUCCESS] Colour crop  -> {colour_path}")
+        print(f"[SUCCESS] Depth crop   -> {depth_path}")
+        print(f"[SUCCESS] Metadata     -> {meta_path}\n")
+
+    return {
+        "crop_path": colour_path,
+        "depth_path": depth_path,
+        "meta_path": meta_path,
+    }
 
 
 # ==========================================
@@ -174,23 +183,7 @@ def save_capture_utility(colour_img, depth_crop, metadata):
 # ==========================================
 
 
-def main():
-    ap = argparse.ArgumentParser(
-        description=(
-            "Compute tilt-corrected 3D centroid (X, Y, Z) and CCW rotation angle (R) "
-            "of a component using a RealSense depth+color camera and AprilTags 0, 1, 2."
-        )
-    )
-    ap.add_argument(
-        "--debug-windows",
-        action="store_true",
-        help=(
-            "Show angle visualizer (Tag 0->1 reference axis + component axis overlay) "
-            "and the depth result image (3D centroid + object mask)."
-        ),
-    )
-    args = ap.parse_args()
-
+def run_pipeline(debug_windows=False, verbose=False):
     # ------------------------------------------------------------------
     # STAGE 1 — Camera Initialization & Frame Capture
     # ------------------------------------------------------------------
@@ -209,7 +202,8 @@ def main():
 
     depth_sensor = profile.get_device().first_depth_sensor()
     if depth_sensor.supports(rs.option.visual_preset):
-        print("Applying 'High Density' preset...")
+        if verbose:
+            print("Applying 'High Density' preset...")
         depth_sensor.set_option(rs.option.visual_preset, 4)
 
     # Temporal filter: eliminates frame-to-frame Z-axis noise
@@ -263,7 +257,8 @@ def main():
                 captured_intrinsics = (
                     depth_frame.profile.as_video_stream_profile().intrinsics
                 )
-                print("Frame and intrinsics captured into memory.")
+                if verbose:
+                    print("Frame and intrinsics captured into memory.")
                 pipeline.stop()
                 started = False
                 cv2.destroyAllWindows()
@@ -287,7 +282,7 @@ def main():
     # Both downstream stages operate on the same detection results.
     # ------------------------------------------------------------------
 
-    corners, ids, roi_bbox, ref_centers = detect_apriltags(img)
+    corners, ids, roi_bbox, ref_centers = detect_apriltags(img, verbose=verbose)
 
     if corners is None:
         print("Error: Could not detect at least 2 AprilTags.", file=sys.stderr)
@@ -611,10 +606,11 @@ def main():
             # Offset angle by 180° to track the re-orientation
             true_angle = (true_angle + 180.0) % 360
 
-            print(
-                "[FIX LOGIC] Reoriented 180deg upside-down frame based strictly on "
-                "immutable Fuse Color pigments."
-            )
+            if verbose:
+                print(
+                    "[FIX LOGIC] Reoriented 180deg upside-down frame based strictly on "
+                    "immutable Fuse Color pigments."
+                )
 
             # Rebuild saturation debug data on the now-correct orientation
             hsv_crop = cv2.cvtColor(horizontal_crop, cv2.COLOR_BGR2HSV)
@@ -644,18 +640,16 @@ def main():
     # STAGE 5 — Final Output
     # ------------------------------------------------------------------
 
-    print(f"\n{'=' * 45}")
     print(f"Centroid X: {true_x_mm:.2f} mm")
     print(f"Centroid Y: {true_y_mm:.2f} mm")
     print(f"Centroid Z: {true_height_mm:.2f} mm")
     print(f"Rotation about Z (R): {relative_angle:.2f} degrees")
-    print(f"{'=' * 45}\n")
 
     # ------------------------------------------------------------------
     # STAGE 6 — Debug Windows & Display
     # ------------------------------------------------------------------
 
-    if args.debug_windows:
+    if debug_windows:
         # Angle visualizer: reference axis (cyan) + component long axis (green arrow)
         vis = img.copy()
 
@@ -734,18 +728,53 @@ def main():
     cv2.waitKey(0)
     cv2.destroyAllWindows()
 
-    save_capture_utility(
+    metadata = {
+        "x_mm": round(float(true_x_mm), 2),
+        "y_mm": round(float(true_y_mm), 2),
+        "z_mm": round(float(true_height_mm), 2),
+        "angle_deg": round(float(relative_angle), 2),
+        "crop_w_px": int(fw),
+        "crop_h_px": int(fh),
+    }
+    saved_paths = save_capture_assets(
         horizontal_crop,
         depth_crop,
-        {
-            "x_mm": round(float(true_x_mm), 2),
-            "y_mm": round(float(true_y_mm), 2),
-            "z_mm": round(float(true_height_mm), 2),
-            "angle_deg": round(float(relative_angle), 2),
-            "crop_w_px": int(fw),
-            "crop_h_px": int(fh),
-        },
+        metadata,
+        verbose=verbose,
     )
+
+    return {
+        **saved_paths,
+        **metadata,
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=(
+            "Compute tilt-corrected 3D centroid (X, Y, Z) and CCW rotation angle (R) "
+            "of a component using a RealSense depth+color camera and AprilTags 0, 1, 2."
+        )
+    )
+    ap.add_argument(
+        "--debug-windows",
+        action="store_true",
+        help=(
+            "Show angle visualizer (Tag 0->1 reference axis + component axis overlay) "
+            "and the depth result image (3D centroid + object mask)."
+        ),
+    )
+    ap.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Show detailed status logs in addition to the final measurements.",
+    )
+    args = ap.parse_args()
+
+    result = run_pipeline(debug_windows=args.debug_windows, verbose=args.verbose)
+    if result is not None and args.verbose:
+        print(f"Saved cropped image: {result['crop_path']}")
 
 
 if __name__ == "__main__":
