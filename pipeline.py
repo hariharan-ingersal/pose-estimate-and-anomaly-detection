@@ -3,18 +3,29 @@ import base64
 import hashlib
 import json
 import os
+import sys
+import threading
 from functools import lru_cache
 
 from openai import OpenAI
 
-from final import run_pipeline
+try:
+    from .compare_defect_golden import run_difference_check
+    from .final import run_pipeline
+except ImportError:
+    from compare_defect_golden import run_difference_check
+    from final import run_pipeline
 
 
 ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+
 INSTRUCTION_PATH = os.path.join(ASSETS_DIR, "GPT_INSTRUCTION.md")
 GOLDEN_IMAGE_PATH = os.path.join(ASSETS_DIR, "golden_image.jpg")
 FUSE_MAP_PATH = os.path.join(ASSETS_DIR, "fuse_annotation_map.png")
 RELAY_MAP_PATH = os.path.join(ASSETS_DIR, "relay_annotation_map.png")
+DIFF_GOLDEN_PATH = os.path.join(ASSETS_DIR, "golden.jpg")
+DIFF_SLOTS_PATH = os.path.join(ASSETS_DIR, "golden_slots.json")
+
 MODEL_NAME = "gpt-5.4"
 IMAGE_DETAIL = "high"
 FUSE_SLOT_NAMES = tuple(f"Fuse Slot {idx}" for idx in range(1, 7))
@@ -196,6 +207,19 @@ def get_cached_tokens(response):
     return cached_tokens, prompt_tokens
 
 
+def show_loading_status(stop_event, message="Inspecting"):
+    frames = (".  ", ".. ", "...")
+    index = 0
+    while not stop_event.is_set():
+        sys.stdout.write(f"\r{message}{frames[index % len(frames)]}")
+        sys.stdout.flush()
+        index += 1
+        stop_event.wait(0.4)
+
+    sys.stdout.write("\r" + " " * (len(message) + 3) + "\r")
+    sys.stdout.flush()
+
+
 def request_anomaly_check(crop_path, verbose=False):
     for path in (
         INSTRUCTION_PATH,
@@ -228,26 +252,43 @@ def request_anomaly_check(crop_path, verbose=False):
         print(f"Sending cropped image to OpenAI: {crop_path}")
         print(f"Prompt cache key: {get_prompt_cache_key()}")
 
-    response = client.responses.create(
-        model=MODEL_NAME,
-        input=[
-            {
-                "role": "system",
-                "content": [
-                    {
-                        "type": "input_text",
-                        "text": get_instructions(),
-                    }
-                ],
-            },
-            {
-                "role": "user",
-                "content": user_content,
-            },
-        ],
-        text={"format": get_output_schema()},
-        extra_body={"prompt_cache_key": get_prompt_cache_key()},
-    )
+    stop_event = None
+    spinner_thread = None
+    if not verbose:
+        stop_event = threading.Event()
+        spinner_thread = threading.Thread(
+            target=show_loading_status,
+            args=(stop_event,),
+            daemon=True,
+        )
+        spinner_thread.start()
+
+    try:
+        response = client.responses.create(
+            model=MODEL_NAME,
+            input=[
+                {
+                    "role": "system",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": get_instructions(),
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": user_content,
+                },
+            ],
+            text={"format": get_output_schema()},
+            extra_body={"prompt_cache_key": get_prompt_cache_key()},
+        )
+    finally:
+        if stop_event is not None:
+            stop_event.set()
+        if spinner_thread is not None:
+            spinner_thread.join()
 
     if verbose:
         cached_tokens, prompt_tokens = get_cached_tokens(response)
@@ -277,6 +318,16 @@ def main():
         action="store_true",
         help="Show detailed status logs from the capture and API pipeline.",
     )
+    parser.add_argument(
+        "--diff-json",
+        action="store_true",
+        help="Print the compare_defect_golden result as JSON.",
+    )
+    parser.add_argument(
+        "--diff-preview",
+        action="store_true",
+        help="Pass through to compare_defect_golden --no-preview and suppress the diff preview window.",
+    )
     args = parser.parse_args()
 
     result = run_pipeline(verbose=args.verbose)
@@ -288,6 +339,13 @@ def main():
 
     anomaly_result = request_anomaly_check(result["crop_path"], verbose=args.verbose)
     print(anomaly_result)
+    run_difference_check(
+        result["crop_path"],
+        golden_path=DIFF_GOLDEN_PATH,
+        slots_path=DIFF_SLOTS_PATH,
+        as_json=args.diff_json,
+        no_preview=args.diff_preview,
+    )
 
 
 if __name__ == "__main__":

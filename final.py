@@ -27,6 +27,10 @@ DISPLAY_ROTATION = 0
 CROPPED_SAVE_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "cropped_captures"
 )
+# Output folder for optionally saved original RGB frames.
+ORIGINAL_SAVE_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "report_captures/position_report"
+)
 # ---------------------
 
 
@@ -146,7 +150,7 @@ def directed_angle_from_plus_x(v_img):
 
 
 def save_capture_assets(colour_img, depth_crop, metadata, verbose=False):
-    """Automatically save the crop, depth array, and metadata and return the paths."""
+    """Automatically save the crop and depth array and return the paths."""
     os.makedirs(CROPPED_SAVE_DIR, exist_ok=True)
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -159,17 +163,18 @@ def save_capture_assets(colour_img, depth_crop, metadata, verbose=False):
         suffix += 1
 
     depth_path = os.path.join(CROPPED_SAVE_DIR, base + "_depth.npy")
-    meta_path = os.path.join(CROPPED_SAVE_DIR, base + "_meta.json")
+    # meta_path = os.path.join(CROPPED_SAVE_DIR, base + "_meta.json")
+    meta_path = None
 
     cv2.imwrite(colour_path, colour_img)
     np.save(depth_path, depth_crop)
-    with open(meta_path, "w", encoding="utf-8") as f:
-        json.dump(metadata, f, indent=2)
+    # with open(meta_path, "w", encoding="utf-8") as f:
+    #     json.dump(metadata, f, indent=2)
 
     if verbose:
         print(f"[SUCCESS] Colour crop  -> {colour_path}")
         print(f"[SUCCESS] Depth crop   -> {depth_path}")
-        print(f"[SUCCESS] Metadata     -> {meta_path}\n")
+        # print(f"[SUCCESS] Metadata     -> {meta_path}\n")
 
     return {
         "crop_path": colour_path,
@@ -178,12 +183,37 @@ def save_capture_assets(colour_img, depth_crop, metadata, verbose=False):
     }
 
 
+def save_original_image_utility(colour_img):
+    """Prompt for a name and save the original captured RGB image."""
+    print("\n--- Save Original RGB Image ---")
+    filename = input(
+        "Enter a filename for the original RGB image (leave blank to skip): "
+    ).strip()
+    if not filename:
+        return None
+
+    os.makedirs(ORIGINAL_SAVE_DIR, exist_ok=True)
+
+    base = os.path.splitext(filename)[0]
+    image_path = os.path.join(ORIGINAL_SAVE_DIR, base + ".png")
+    suffix = 1
+    while os.path.exists(image_path):
+        image_path = os.path.join(ORIGINAL_SAVE_DIR, f"{base}_{suffix:02d}.png")
+        suffix += 1
+
+    cv2.imwrite(image_path, colour_img)
+    print(f"[SUCCESS] Original RGB image -> {image_path}\n")
+    return image_path
+
+
 # ==========================================
 # MAIN PIPELINE
 # ==========================================
 
 
-def run_pipeline(debug_windows=False, verbose=False):
+def run_pipeline(
+    debug_windows=False, verbose=False, save_og=False, preview_cropped=False
+):
     # ------------------------------------------------------------------
     # STAGE 1 — Camera Initialization & Frame Capture
     # ------------------------------------------------------------------
@@ -275,6 +305,9 @@ def run_pipeline(debug_windows=False, verbose=False):
         return
 
     img = captured_color
+    original_image_path = None
+    if save_og:
+        original_image_path = save_original_image_utility(img)
     img_h_full, img_w_full = img.shape[:2]
 
     # ------------------------------------------------------------------
@@ -723,10 +756,10 @@ def run_pipeline(debug_windows=False, verbose=False):
         # Depth result window: tag annotations + object contour + 3D coordinate text
         cv2.imshow("Depth Result  [3D Centroid + Object Mask]", result_image)
 
-    # Always show the precision-cropped component
-    cv2.imshow("Precision Sliced Relay Box", horizontal_crop)
-    cv2.waitKey(0)
-    cv2.destroyAllWindows()
+    if preview_cropped:
+        cv2.imshow("Precision Sliced Relay Box", horizontal_crop)
+        cv2.waitKey(0)
+        cv2.destroyAllWindows()
 
     metadata = {
         "x_mm": round(float(true_x_mm), 2),
@@ -746,6 +779,7 @@ def run_pipeline(debug_windows=False, verbose=False):
     return {
         **saved_paths,
         **metadata,
+        "original_image_path": original_image_path,
     }
 
 
@@ -770,11 +804,28 @@ def main():
         action="store_true",
         help="Show detailed status logs in addition to the final measurements.",
     )
+    ap.add_argument(
+        "--save-og",
+        action="store_true",
+        help="Prompt to save the original captured RGB image to the original_captures folder.",
+    )
+    ap.add_argument(
+        "--preview-cropped",
+        action="store_true",
+        help="Show the cropped horizontal image and wait for a key press before continuing.",
+    )
     args = ap.parse_args()
 
-    result = run_pipeline(debug_windows=args.debug_windows, verbose=args.verbose)
+    result = run_pipeline(
+        debug_windows=args.debug_windows,
+        verbose=args.verbose,
+        save_og=args.save_og,
+        preview_cropped=args.preview_cropped,
+    )
     if result is not None and args.verbose:
         print(f"Saved cropped image: {result['crop_path']}")
+        if result["original_image_path"] is not None:
+            print(f"Saved original image: {result['original_image_path']}")
 
 
 if __name__ == "__main__":

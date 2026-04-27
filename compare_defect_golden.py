@@ -1071,6 +1071,49 @@ def compare_to_golden(
     }
 
 
+def emit_compare_result(
+    result: Dict,
+    *,
+    as_json: bool = False,
+    no_preview: bool = False,
+) -> None:
+    should_preview = bool(result["changed_slots"]) and not no_preview
+
+    if as_json:
+        json_result = {k: v for k, v in result.items() if k != "preview_image"}
+        print(json.dumps(json_result, indent=2))
+    else:
+        changed_slots = result["changed_slots"]
+        if changed_slots:
+            print("Changed slots: " + ", ".join(changed_slots))
+        else:
+            print("Changed slots: none")
+        if should_preview:
+            print("Preview window will open. Close it to exit.")
+
+    if should_preview:
+        cv2.imshow("Golden Comparison Preview", result["preview_image"])
+        cv2.waitKey(0)
+        cv2.destroyAllWindows()
+
+
+def run_difference_check(
+    defective_path: str,
+    *,
+    golden_path: str,
+    slots_path: str = DEFAULT_SLOTS_PATH,
+    as_json: bool = False,
+    no_preview: bool = False,
+) -> Dict:
+    result = compare_to_golden(
+        golden_path,
+        defective_path,
+        slots_path=slots_path,
+    )
+    emit_compare_result(result, as_json=as_json, no_preview=no_preview)
+    return result
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Compare a defect crop against the golden crop and mark changed slots."
@@ -1104,31 +1147,16 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        result = compare_to_golden(
-            args.golden,
+        run_difference_check(
             args.defective,
+            golden_path=args.golden,
             slots_path=args.slots,
+            as_json=args.json,
+            no_preview=args.no_preview,
         )
     except FileNotFoundError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-
-    if args.json:
-        json_result = {k: v for k, v in result.items() if k != "preview_image"}
-        print(json.dumps(json_result, indent=2))
-    else:
-        changed_slots = result["changed_slots"]
-        if changed_slots:
-            print("Changed slots: " + ", ".join(changed_slots))
-        else:
-            print("Changed slots: none")
-        if not args.no_preview:
-            print("Preview window will open. Close it to exit.")
-
-    if not args.no_preview:
-        cv2.imshow("Golden Comparison Preview", result["preview_image"])
-        cv2.waitKey(0)
-        cv2.destroyAllWindows()
 
     return 0
 
