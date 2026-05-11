@@ -1,97 +1,160 @@
 # 3D Pose Estimation Meets Generative AI for Robotic Inspection
 
-This project combines:
+This repository contains the implementation for the master's project **"3D Pose Estimation Meets Generative AI for Robotic Inspection."** The system combines RGB-D pose estimation, AprilTag-based spatial referencing, golden-reference comparison, and vision-language-model-based defect reasoning for relay-box inspection.
 
-- 3D pose estimation from an Intel RealSense depth camera
-- AprilTag-based reference alignment
-- component crop extraction and measurement
-- rule-based slot comparison against a golden reference
-- OpenAI-based anomaly description
-- optional wake-word-driven voice control
+## Project Summary
 
-## Folder Overview
+The pipeline performs the following tasks:
 
-- `voice_inspection_assistant.py`: Main entry point. Runs the voice-driven inspection flow, opens the live camera preview after wake-word detection, captures a frame on confirmation, runs anomaly analysis, and reports changed slots.
-- `compare_defect_golden.py`: Compares a captured crop against the golden reference and reports changed fuse and relay slots.
-- `utils/slot_capture.py`: Utility for manually defining slot bounding boxes on a golden reference image.
-- `assets/`: Reference data used by the OpenAI and comparison stages.
+1. Capture aligned RGB and depth data from an Intel RealSense D405 camera.
+2. Detect AprilTags to define a reference frame and estimate object pose.
+3. Segment, reorient, and crop the relay/fuse box into a normalized inspection view.
+4. Compare the crop against a golden reference using both RGB and depth cues.
+5. Send the normalized crop and reference assets to an OpenAI model for slot-level anomaly reasoning.
+6. Return pose values together with human-readable inspection output.
 
-## Assets
+## Repository Structure
 
-The `assets/` folder currently contains:
+- `pose_capture_pipeline.py`  
+  Captures RGB-D data, estimates pose, normalizes the relay-box orientation, and saves the cropped inspection image.
 
-- `GPT_INSTRUCTION.md`
-- `golden_image.jpg`
-- `fuse_annotation_map.png`
-- `relay_annotation_map.png`
-- `golden.jpg`
-- `golden_slots.json`
-- `golden_depth.npy`
+- `anomaly_inspection_pipeline.py`  
+  Runs the post-capture inspection pipeline, including OpenAI-based slot assessment and golden-reference comparison.
 
-These files are used by `anomaly_inspection_pipeline.py` and the golden-reference comparison flow.
+- `compare_defect_golden.py`  
+  Performs traditional comparison against the golden reference using image alignment, slot-level analysis, and RGB/depth features.
 
-## Installation
+- `voice_inspection_assistant.py`  
+  Optional voice-driven interface for hands-free inspection.
 
-Install the Python dependencies with:
+- `utils/slot_capture.py`  
+  Utility for manually defining fuse and relay slot bounding boxes on the golden reference image.
+
+- `assets/`  
+  Reference images, annotation maps, slot definitions, prompt instructions, and golden depth data used by the inspection pipeline.
+
+## Reference Assets
+
+The `assets/` folder contains the fixed references used by the pipeline:
+
+| File | Purpose |
+| --- | --- |
+| `GPT_INSTRUCTION.md` | Prompt instructions for the OpenAI inspection stage |
+| `golden_image.jpg` | Golden RGB reference used in the OpenAI inspection stage |
+| `fuse_annotation_map.png` | Fuse-slot map for the OpenAI inspection stage |
+| `relay_annotation_map.png` | Relay-slot map for the OpenAI inspection stage |
+| `golden.jpg` | Golden RGB reference used by the traditional comparison stage |
+| `golden_depth.npy` | Golden depth reference paired with `golden.jpg` |
+| `golden_slots.json` | Manually defined fuse and relay slot bounding boxes |
+
+## Requirements
+
+- Windows machine
+- Python environment with the packages listed in `requirements.txt`
+- Intel RealSense D405 camera and compatible RealSense runtime
+- OpenAI API key for the VLM inspection stage
+
+Install dependencies with:
 
 ```bash
 pip install -r requirements.txt
 ```
 
-Note: `pyrealsense2` may require separate Intel RealSense SDK or platform-specific setup depending on your system and Python version.
+Note: `pyrealsense2` may require Intel RealSense SDK or platform-specific setup depending on the local Python environment.
 
-## Typical Workflow
+## Environment Variables
 
-Run `voice_inspection_assistant.py` as the standard project entry point for end-to-end inspection:
+Set the required OpenAI API key before running the OpenAI inspection stage:
 
 ```bash
-python voice_inspection_assistant.py
+OPENAI_API_KEY=your_api_key_here
 ```
 
-### Main Entry Point Arguments
+The voice assistant can also use these optional environment variables:
 
-| Argument                    | Description                                                       |
-| --------------------------- | ----------------------------------------------------------------- |
-| `--command-timeout <float>` | Set how long to wait for spoken confirmation after preview opens. |
-| `--capture-delay <float>`   | Delay between spoken confirmation and frame capture.              |
-| `--diff-json`               | Print the slot-comparison result as JSON.                         |
-| `--diff-preview`            | Suppress the comparison preview window.                           |
-| `--no-speech`               | Print prompts without text-to-speech audio.                       |
-| `-v`, `--verbose`           | Enable detailed wake-word and command logs.                       |
+```bash
+VOSK_MODEL_PATH=path_to_local_vosk_model
+WAKEWORD_MODEL_PATH=path_to_wakeword_model
+WAKEWORD_LABEL=hey jarvis
+```
 
-## Development and Debugging
+## Recommended Usage
 
-The following scripts can be run separately during development or debugging:
+The simplest way to understand the project is to run the pipeline in two stages:
 
-- `pose_capture_pipeline.py`: Captures and processes a component image from the RealSense camera, estimates pose, and saves the cropped inspection output.
-- `anomaly_inspection_pipeline.py`: Runs the post-capture OpenAI inspection and golden-reference comparison flow.
-
-### Run `pose_capture_pipeline.py`
+### 1. Capture and Normalize the Relay Box
 
 ```bash
 python pose_capture_pipeline.py
 ```
 
-| Argument            | Description                                                                      |
-| ------------------- | -------------------------------------------------------------------------------- |
-| `--debug-windows`   | Show debug visualization windows for tag axis, component axis, and depth result. |
-| `-v`, `--verbose`   | Print detailed capture and processing logs.                                      |
-| `--save-og`         | Prompt to save the original captured RGB image.                                  |
-| `--preview-cropped` | Show the final cropped image and wait for a key press before continuing.         |
+Useful options:
 
-### Run `anomaly_inspection_pipeline.py`
+- `--debug-windows`  
+  Show intermediate debug windows for pose and segmentation output.
+
+- `--preview-cropped`  
+  Show the normalized crop before continuing.
+
+- `--save-og`  
+  Save the original captured RGB image.
+
+- `-v`, `--verbose`  
+  Print detailed capture and processing logs.
+
+### 2. Run Semantic Inspection and Golden-Reference Comparison
 
 ```bash
 python anomaly_inspection_pipeline.py
 ```
 
-| Argument          | Description                                                        |
-| ----------------- | ------------------------------------------------------------------ |
-| `-v`, `--verbose` | Print detailed logs from the capture and OpenAI inspection stages. |
-| `--diff-json`     | Print the `compare_defect_golden` result as JSON.                  |
-| `--diff-preview`  | Suppress the diff preview window from `compare_defect_golden`.     |
+Useful options:
 
-## Notes
+- `--diff-json`  
+  Print the golden-reference comparison result as JSON.
 
-- `pose_capture_pipeline.py` writes captured crops to a `cropped_captures/` directory when the pipeline runs.
-- Runtime-generated capture folders are created when the scripts execute.
+- `--diff-preview`  
+  Suppress the comparison preview window.
+
+- `-v`, `--verbose`  
+  Print detailed inspection logs.
+
+## Optional Voice-Controlled Workflow
+
+For end-to-end hands-free use, run:
+
+```bash
+python voice_inspection_assistant.py
+```
+
+Useful options:
+
+- `--command-timeout <float>`  
+  Set how long the assistant waits for spoken confirmation.
+
+- `--capture-delay <float>`  
+  Delay between spoken confirmation and frame capture.
+
+- `--no-speech`  
+  Disable text-to-speech output.
+
+- `--diff-json`  
+  Print the comparison result as JSON.
+
+- `--diff-preview`  
+  Suppress the comparison preview window.
+
+- `-v`, `--verbose`  
+  Enable detailed wake-word and command logs.
+
+Note: the voice workflow depends on `openwakeword`, `vosk`, and `sounddevice`. A local Vosk model may need to be downloaded separately.
+
+## Development Notes
+
+- The project uses a golden-reference workflow rather than a large labeled training dataset.
+- The traditional comparison stage uses both RGB and depth references for slot-level checks.
+- Runtime-generated capture folders and cropped outputs are created when the scripts execute.
+
+## Submission Note
+
+This repository is intended to accompany the written master's project report as the implementation archive referenced in Appendix A.
