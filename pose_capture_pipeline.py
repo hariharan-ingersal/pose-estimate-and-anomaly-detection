@@ -1,14 +1,4 @@
-# pose_capture_pipeline.py
-# Combined pipeline: tilt-corrected 3D centroid (X, Y, Z) + rotation angle (R)
-# relative to the Tag 0 → Tag 1 reference axis.
-#
-# Requires: RealSense depth camera + AprilTags 0, 1, 2 in view.
-#
-# Output format:
-#   Centroid X: ---- mm
-#   Centroid Y: ---- mm
-#   Centroid Z: ---- mm
-#   Rotation about Z (R): ---- degrees
+"""Capture, localize, and normalize the relay-box crop from RealSense RGB-D data."""
 
 import pyrealsense2 as rs
 import numpy as np
@@ -16,29 +6,18 @@ import cv2
 import argparse
 import sys
 import os
-import json
 import time
 from datetime import datetime
 from dataclasses import dataclass
 
-# --- CONFIGURATION ---
-# Rotate the FINAL preview window only (0, 90, 180, -90).
-# Do NOT rotate the raw depth/color arrays before math!
+# Rotate the preview window only; keep raw arrays unchanged for measurements.
 DISPLAY_ROTATION = 0
-# Output folder for auto-saved cropped captures.
 CROPPED_SAVE_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "cropped_captures"
 )
-# Output folder for optionally saved original RGB frames.
 ORIGINAL_SAVE_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "report_captures/position_report"
 )
-# ---------------------
-
-
-# ==========================================
-# SHARED HELPER FUNCTIONS
-# ==========================================
 
 
 @dataclass
@@ -77,7 +56,7 @@ def detect_apriltags(img, verbose=False):
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_25h9)
     parameters = cv2.aruco.DetectorParameters()
 
-    # Support both OpenCV 4.7+ (ArucoDetector class) and older builds
+    # Support both newer and older OpenCV ArUco APIs.
     try:
         detector = cv2.aruco.ArucoDetector(dictionary, parameters)
         corners, ids, rejected = detector.detectMarkers(gray)
@@ -102,7 +81,7 @@ def detect_apriltags(img, verbose=False):
         )
         return None, None, None, None
 
-    # Extract pixel centers of Tag ID 0 and Tag ID 1 for the 2-D reference axis
+    # Capture Tag 0 and Tag 1 centers for the reference axis.
     flat_ids = ids.flatten()
     tag_centers = {}
     for i, tag_id in enumerate(flat_ids):
@@ -124,7 +103,7 @@ def detect_apriltags(img, verbose=False):
                 f"(WARNING: Tag ID 0 and/or 1 not found — falling back to camera horizontal axis)"
             )
 
-    # Tight inward shrink (-20 px) to exclude tag pixels from the component mask
+    # Shrink inward slightly to exclude tag pixels from the component mask.
     pad = -20
     x = max(0, x + pad)
     y = max(0, y + pad)
@@ -182,23 +161,18 @@ def save_capture_assets(colour_img, depth_crop, metadata, verbose=False):
         suffix += 1
 
     depth_path = os.path.join(CROPPED_SAVE_DIR, base + "_depth.npy")
-    # meta_path = os.path.join(CROPPED_SAVE_DIR, base + "_meta.json")
-    meta_path = None
 
     cv2.imwrite(colour_path, colour_img)
     np.save(depth_path, depth_crop)
-    # with open(meta_path, "w", encoding="utf-8") as f:
-    #     json.dump(metadata, f, indent=2)
 
     if verbose:
         print(f"[SUCCESS] Colour crop  -> {colour_path}")
         print(f"[SUCCESS] Depth crop   -> {depth_path}")
-        # print(f"[SUCCESS] Metadata     -> {meta_path}\n")
 
     return {
         "crop_path": colour_path,
         "depth_path": depth_path,
-        "meta_path": meta_path,
+        "meta_path": None,
     }
 
 
@@ -242,13 +216,13 @@ def open_preview_session(verbose=False):
     pipeline = rs.pipeline()
     config = rs.config()
 
-    # Both streams required: depth for 3-D math, color for vision pipeline
+    # Depth and color are both required for localization and cropping.
     config.enable_stream(rs.stream.depth, 1280, 720, rs.format.z16, 30)
     config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 30)
 
     profile = pipeline.start(config)
 
-    # Align depth pixels to color camera space so pixel coords are shared
+    # Align depth into color camera space so both streams share pixel coordinates.
     align = rs.align(rs.stream.color)
 
     depth_sensor = profile.get_device().first_depth_sensor()
@@ -278,7 +252,7 @@ def update_preview_frame(session, show_preview=True):
     if not depth_frame or not color_frame:
         return None
 
-    # Apply temporal filter BEFORE reading data arrays
+    # Filter frames before reading the aligned arrays.
     depth_frame = session.temporal_filter.process(depth_frame)
     depth = np.asanyarray(depth_frame.get_data())
     color = np.asanyarray(color_frame.get_data())
@@ -356,11 +330,6 @@ def wait_for_manual_capture(session, verbose=False):
             return None
 
 
-# ==========================================
-# MAIN PIPELINE
-# ==========================================
-
-
 def analyze_captured_frame(
     captured_frame,
     debug_windows=False,
@@ -384,11 +353,7 @@ def analyze_captured_frame(
         original_image_path = save_original_image_utility(img)
     img_h_full, img_w_full = img.shape[:2]
 
-    # ------------------------------------------------------------------
-    # STAGE 2 — Shared AprilTag Detection
-    # Both downstream stages operate on the same detection results.
-    # ------------------------------------------------------------------
-
+    # Stage 2: detect AprilTags and define the working ROI.
     corners, ids, roi_bbox, ref_centers = detect_apriltags(img, verbose=verbose)
 
     if corners is None:
@@ -397,13 +362,10 @@ def analyze_captured_frame(
 
     x, y, w, h = roi_bbox
 
-    # ------------------------------------------------------------------
-    # STAGE 3 — Tilt-Corrected 3-D Centroid Coordinates  (from depth.py)
-    # ------------------------------------------------------------------
-
+    # Stage 3: compute the tilt-corrected 3D centroid from depth and tag geometry.
     result_image = img.copy()
 
-    # Step 3a: Back-project each tag center into 3-D using median-sampled depth
+    # Back-project each tag center using median depth from a small neighborhood.
     tags_3d = {}
     for i in range(len(ids)):
         tag_id = ids[i][0]
@@ -412,7 +374,7 @@ def analyze_captured_frame(
         u = int(np.mean(tag_corners[:, 0]))
         v = int(np.mean(tag_corners[:, 1]))
 
-        # Median over a 5×5 pixel box for robust single-pixel depth
+        # Use a 5x5 neighborhood for more stable depth at the tag center.
         box = 5
         y_min = max(0, v - box)
         y_max = min(captured_depth.shape[0], v + box)
@@ -439,7 +401,7 @@ def analyze_captured_frame(
                 2,
             )
 
-    # Step 3b: Strict plane definition — all 3 tags required to prevent plane wobble
+    # Require all three tags to define a stable reference plane.
     if not all(tag in tags_3d for tag in [0, 1, 2]):
         print(
             "Error: Tags 0, 1, and 2 must all be visible to calculate the reference "
@@ -448,9 +410,9 @@ def analyze_captured_frame(
         )
         return
 
-    p0 = tags_3d[0]  # Origin of the coordinate system
-    p1 = tags_3d[1]  # Defines the X-axis direction
-    p2 = tags_3d[2]  # Third point — pins the reference plane
+    p0 = tags_3d[0]
+    p1 = tags_3d[1]
+    p2 = tags_3d[2]
 
     v1 = p1 - p0
     v2 = p2 - p0
@@ -458,15 +420,15 @@ def analyze_captured_frame(
     normal = np.cross(v1, v2)
     normal = normal / np.linalg.norm(normal)
     if normal[2] > 0:
-        normal = -normal  # Always point the normal toward the camera
+        normal = -normal
 
     x_axis = v1 / np.linalg.norm(v1)
     y_axis = np.cross(normal, x_axis)
 
-    # Step 3c: Object detection with safe-zone masking
+    # Detect the closest object region inside a safe central area.
     d = captured_depth
 
-    # Safe Zone: discard the outer 80-pixel border to suppress stereo edge-noise
+    # Ignore the outer border to reduce stereo edge noise.
     safe_margin = 80
     safe_mask = np.zeros_like(d, dtype=np.uint8)
     cv2.rectangle(
@@ -485,7 +447,7 @@ def analyze_captured_frame(
         print("Error: No valid depth readings inside the safe zone.", file=sys.stderr)
         return
 
-    # Closest-object threshold: 1st-percentile depth + 20 mm tolerance
+    # Threshold around the nearest depth cluster.
     min_dist_mm = np.percentile(valid_depths, 1)
     tolerance_mm = 20
     object_threshold = min_dist_mm + tolerance_mm
@@ -511,9 +473,7 @@ def analyze_captured_frame(
     obj_u = int(M_obj["m10"] / M_obj["m00"])
     obj_v = int(M_obj["m01"] / M_obj["m00"])
 
-    # Step 3d: Robust top-surface depth sampling
-    # Use the 5th-percentile depth across the ENTIRE object mask (not just one pixel)
-    # to bypass artificially deep readings caused by dark ink or glossy logos.
+    # Estimate object top depth from the 5th percentile over the full object mask.
     obj_depths = d_mm[object_mask]
     if obj_depths.size == 0:
         print("Error: No valid depth pixels inside the object mask.", file=sys.stderr)
@@ -529,13 +489,13 @@ def analyze_captured_frame(
 
     cv2.circle(result_image, (obj_u, obj_v), 5, (0, 255, 0), -1)
 
-    # Step 3e: Project onto the tilt-corrected plane axes
+    # Project the object point into the tilt-corrected coordinate frame.
     vec_to_obj = obj_3d - p0
     true_x_mm = np.dot(vec_to_obj, x_axis) * 1000
     true_y_mm = np.dot(vec_to_obj, y_axis) * 1000
     true_height_mm = abs(np.dot(vec_to_obj, normal)) * 1000
 
-    # Annotate result_image with coordinate readouts near the centroid
+    # Overlay coordinate readouts near the centroid.
     info_text = [
         f"True X: {true_x_mm:.1f} mm",
         f"True Y: {true_y_mm:.1f} mm",
@@ -554,30 +514,25 @@ def analyze_captured_frame(
             2,
         )
 
-    # Semi-transparent green overlay over the detected object pixels
+    # Highlight the detected object mask.
     overlay = result_image.copy()
     overlay[object_mask] = (0, 255, 0)
     cv2.addWeighted(overlay, 0.3, result_image, 0.7, 0, result_image)
 
-    # ------------------------------------------------------------------
-    # STAGE 4 — Rotation Angle Relative to Tag 0→Tag 1 Axis
-    #           (from daiertek_pose_orthogonal.py)
-    # ------------------------------------------------------------------
-
-    # Step 4a: Reference axis angle (CCW positive) from Tag 0 → Tag 1 pixel vector
+    # Stage 4: estimate component rotation relative to the Tag 0 -> Tag 1 axis.
     if ref_centers is not None:
         ref_vec = ref_centers[1] - ref_centers[0]
         ref_axis_angle = np.degrees(np.arctan2(-ref_vec[1], ref_vec[0]))
     else:
-        ref_axis_angle = 0.0  # Fallback: camera horizontal axis
+        ref_axis_angle = 0.0
 
-    # Step 4b: Dark-pixel anchor mask at full image resolution, restricted to ROI
+    # Build a dark-pixel mask inside the ROI.
     full_mask = np.zeros((img_h_full, img_w_full), dtype=np.uint8)
     gray_crop = cv2.cvtColor(img[y : y + h, x : x + w], cv2.COLOR_BGR2GRAY)
     _, dark_crop = cv2.threshold(gray_crop, 90, 255, cv2.THRESH_BINARY_INV)
     full_mask[y : y + h, x : x + w] = dark_crop
 
-    # Step 4c: Erase all AprilTag regions globally to prevent angle skew
+    # Remove AprilTag regions from the mask.
     for corner_group in corners:
         tx, ty, tw, th = cv2.boundingRect(corner_group[0].astype(np.int32))
         tag_erase_pad = 25
@@ -592,14 +547,13 @@ def analyze_captured_frame(
             -1,
         )
 
-    # Step 4d: Rough blobification — merge the box body and wire stubs into one mass
+    # Close gaps so the component forms one connected blob.
     short_edge = min(w, h)
     close_kernel = max(10, int(short_edge * 0.04))
     ck = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_kernel, close_kernel))
     blob_mask = cv2.morphologyEx(full_mask, cv2.MORPH_CLOSE, ck, iterations=2)
 
-    # Step 4e: Phantom mask — a massive 40% circular erosion annihilates wire tails
-    # strictly in memory so the minAreaRect angle is derived from the box body only.
+    # Open the blob to suppress wire tails before orientation estimation.
     open_kernel = max(35, int(short_edge * 0.40))
     ok = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (open_kernel, open_kernel))
     phantom_mask = cv2.morphologyEx(blob_mask, cv2.MORPH_OPEN, ok, iterations=1)
@@ -619,7 +573,7 @@ def analyze_captured_frame(
     (cx, cy), (rw, rh), _ = rect_rough
     box_rough = np.rint(cv2.boxPoints(rect_rough)).astype(int)
 
-    # Step 4f: Clipping detection — warn if any body corner falls outside the ROI
+    # Warn if the component body extends outside the ROI.
     roi_x1, roi_y1, roi_x2, roi_y2 = x, y, x + w, y + h
     clipped_corners = [
         corner
@@ -639,13 +593,10 @@ def analyze_captured_frame(
     v_unit = longest_edge_unit_vector(box_rough)
     angle_deg, v_dir_img = directed_angle_from_plus_x(v_unit)
 
-    # rot_angle: passed to warpAffine to physically flatten the image
     rot_angle = np.degrees(np.arctan2(v_unit[1], v_unit[0]))
-
-    # true_angle: CCW-positive angle of the component's long axis (image convention)
     true_angle = np.degrees(np.arctan2(-v_unit[1], v_unit[0]))
 
-    # Step 4g: Global upright rotation — flatten both the photo and the blob mask
+    # Rotate the image and mask into a horizontal orientation.
     M_rot = cv2.getRotationMatrix2D((cx, cy), rot_angle, 1.0)
     img_flat = cv2.warpAffine(
         img, M_rot, (img_w_full, img_h_full), flags=cv2.INTER_CUBIC
@@ -654,9 +605,7 @@ def analyze_captured_frame(
         blob_mask, M_rot, (img_w_full, img_h_full), flags=cv2.INTER_NEAREST
     )
 
-    # Step 4h: Orthogonal pole morphology — the industrial slicer.
-    # With the component now lying flat, X-pole kills vertical protrusions (mounting tabs);
-    # Y-pole kills horizontal protrusions (the thick braided wire loom).
+    # Remove remaining protrusions with orthogonal morphology.
     L = int(max(rw, rh))
     H = int(min(rw, rh))
 
@@ -668,7 +617,7 @@ def analyze_captured_frame(
     pole_y = cv2.getStructuringElement(cv2.MORPH_RECT, (1, pole_y_len))
     clean_flat = cv2.morphologyEx(clean_flat, cv2.MORPH_OPEN, pole_y)
 
-    # Step 4i: Pure rectangular harvest via boundingRect on the surviving contour
+    # Crop the surviving rectangular component region.
     clean_contours, _ = cv2.findContours(
         clean_flat, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
     )
@@ -680,24 +629,19 @@ def analyze_captured_frame(
         return
     final_cnt = max(clean_contours, key=cv2.contourArea)
 
-    # boundingRect on the geometrically-flat survivor snaps to the last millimeter
-    # of physical plastic — no rotation artifact, no wire bleed.
     fx, fy, fw, fh = cv2.boundingRect(final_cnt)
     horizontal_crop = img_flat[fy : fy + fh, fx : fx + fw]
     if horizontal_crop.size == 0:
         print("Error: Crop region is empty.", file=sys.stderr)
         return
 
-    # Step 4j: Immutable Pigment Failsafe — orientation tracking via fuse color centroid.
-    # Saturated (vivid) pixels belong to the colored fuses, which are always on a fixed end.
-    # If their centroid is on the wrong side, the crop is upside-down → flip 180° + correct angle.
+    # Reorient the crop if the fuse-color centroid appears on the wrong side.
     hsv_crop = cv2.cvtColor(horizontal_crop, cv2.COLOR_BGR2HSV)
     sat_channel = hsv_crop[:, :, 1]
 
-    # Threshold: keep only highly saturated (vibrant) pixels — the fuse molecules
     _, saturated_raw = cv2.threshold(sat_channel, 120, 255, cv2.THRESH_BINARY)
 
-    # Evaporate weak reflective noise from flat plastic surfaces under ambient room lighting
+    # Remove small saturated speckles from reflections and noise.
     speckle_eraser = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
     saturated_mask = cv2.morphologyEx(saturated_raw, cv2.MORPH_OPEN, speckle_eraser)
 
@@ -706,20 +650,16 @@ def analyze_captured_frame(
     if M_sat["m00"] > 0:
         sat_cx = M_sat["m10"] / M_sat["m00"]
         if sat_cx > (fw / 2):
-            # Fuse color mass is on the right half — component is facing backward
             horizontal_crop = cv2.rotate(horizontal_crop, cv2.ROTATE_180)
             flipped_180 = True
 
-            # Offset angle by 180° to track the re-orientation
             true_angle = (true_angle + 180.0) % 360
 
             if verbose:
                 print(
-                    "[FIX LOGIC] Reoriented 180deg upside-down frame based strictly on "
-                    "immutable Fuse Color pigments."
+                    "[FIX LOGIC] Reoriented upside-down crop using fuse-color centroid."
                 )
 
-            # Rebuild saturation debug data on the now-correct orientation
             hsv_crop = cv2.cvtColor(horizontal_crop, cv2.COLOR_BGR2HSV)
             sat_channel = hsv_crop[:, :, 1]
             _, saturated_raw = cv2.threshold(sat_channel, 120, 255, cv2.THRESH_BINARY)
@@ -727,14 +667,12 @@ def analyze_captured_frame(
                 saturated_raw, cv2.MORPH_OPEN, speckle_eraser
             )
 
-    # Step 4k: Compute the rotation angle relative to the Tag 0→1 reference axis
+    # Report the angle relative to the Tag 0 -> Tag 1 axis.
     relative_angle = true_angle - ref_axis_angle
 
-    # Normalize into [0, 360) — always expressed as CCW rotation
     relative_angle = relative_angle % 360
 
-    # Step 4l: Extract the depth crop using the exact same transforms as the colour crop.
-    # captured_depth (z16 raw) → float32 mm → rotated → sliced → optionally flipped.
+    # Apply the same transforms to the depth crop.
     depth_mm = captured_depth.astype(np.float32) * depth_scale * 1000.0
     depth_flat = cv2.warpAffine(
         depth_mm, M_rot, (img_w_full, img_h_full), flags=cv2.INTER_NEAREST
@@ -743,21 +681,13 @@ def analyze_captured_frame(
     if flipped_180:
         depth_crop = cv2.rotate(depth_crop, cv2.ROTATE_180)
 
-    # ------------------------------------------------------------------
-    # STAGE 5 — Final Output
-    # ------------------------------------------------------------------
-
     print(f"Centroid X: {true_x_mm:.2f} mm")
     print(f"Centroid Y: {true_y_mm:.2f} mm")
     print(f"Centroid Z: {true_height_mm:.2f} mm")
     print(f"Rotation about Z (R): {relative_angle:.2f} degrees")
 
-    # ------------------------------------------------------------------
-    # STAGE 6 — Debug Windows & Display
-    # ------------------------------------------------------------------
-
     if debug_windows:
-        # Angle visualizer: reference axis (cyan) + component long axis (green arrow)
+        # Show the reference axis and component axis.
         vis = img.copy()
 
         if ref_centers is not None:
@@ -798,7 +728,7 @@ def analyze_captured_frame(
                 2,
             )
 
-        # Component long axis: arrowhead points toward the fuse side
+        # Draw the component long axis.
         comp_cx, comp_cy = int(cx), int(cy)
         ext = 300
         true_angle_rad = np.radians(true_angle)
@@ -816,7 +746,7 @@ def analyze_captured_frame(
         )
         cv2.circle(vis, (comp_cx, comp_cy), 6, (0, 255, 80), -1)
 
-        # Text overlay: computed relative angle
+        # Label the relative angle.
         label = f"Angle vs Tag0->1 axis: {relative_angle:.2f} deg (CCW)"
         cv2.putText(
             vis, label, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255, 255, 255), 3
@@ -827,7 +757,6 @@ def analyze_captured_frame(
 
         cv2.imshow("Angle Visualizer  [Tag Axis = Cyan | Component Axis = Green]", vis)
 
-        # Depth result window: tag annotations + object contour + 3D coordinate text
         cv2.imshow("Depth Result  [3D Centroid + Object Mask]", result_image)
 
     if preview_cropped:
