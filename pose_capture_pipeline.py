@@ -1,4 +1,4 @@
-# final.py
+# pose_capture_pipeline.py
 # Combined pipeline: tilt-corrected 3D centroid (X, Y, Z) + rotation angle (R)
 # relative to the Tag 0 → Tag 1 reference axis.
 #
@@ -17,7 +17,9 @@ import argparse
 import sys
 import os
 import json
+import time
 from datetime import datetime
+from dataclasses import dataclass
 
 # --- CONFIGURATION ---
 # Rotate the FINAL preview window only (0, 90, 180, -90).
@@ -37,6 +39,23 @@ ORIGINAL_SAVE_DIR = os.path.join(
 # ==========================================
 # SHARED HELPER FUNCTIONS
 # ==========================================
+
+
+@dataclass
+class CapturedFrame:
+    depth: np.ndarray
+    color: np.ndarray
+    intrinsics: object
+    depth_scale: float
+
+
+@dataclass
+class PreviewSession:
+    pipeline: rs.pipeline
+    align: rs.align
+    temporal_filter: rs.temporal_filter
+    depth_scale: float
+    latest_frame: CapturedFrame | None = None
 
 
 def detect_apriltags(img, verbose=False):
@@ -206,18 +225,20 @@ def save_original_image_utility(colour_img):
     return image_path
 
 
-# ==========================================
-# MAIN PIPELINE
-# ==========================================
+def rotate_preview_image(colour_img):
+    """Return the preview image after applying DISPLAY_ROTATION."""
+    preview_colour = colour_img.copy()
+    if DISPLAY_ROTATION == 90:
+        preview_colour = cv2.rotate(preview_colour, cv2.ROTATE_90_CLOCKWISE)
+    elif DISPLAY_ROTATION == 180:
+        preview_colour = cv2.rotate(preview_colour, cv2.ROTATE_180)
+    elif DISPLAY_ROTATION == -90:
+        preview_colour = cv2.rotate(preview_colour, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    return preview_colour
 
 
-def run_pipeline(
-    debug_windows=False, verbose=False, save_og=False, preview_cropped=False
-):
-    # ------------------------------------------------------------------
-    # STAGE 1 — Camera Initialization & Frame Capture
-    # ------------------------------------------------------------------
-
+def open_preview_session(verbose=False):
+    """Start the RealSense preview session and return the camera resources."""
     pipeline = rs.pipeline()
     config = rs.config()
 
@@ -236,73 +257,126 @@ def run_pipeline(
             print("Applying 'High Density' preset...")
         depth_sensor.set_option(rs.option.visual_preset, 4)
 
-    # Temporal filter: eliminates frame-to-frame Z-axis noise
-    temporal_filter = rs.temporal_filter()
+    return PreviewSession(
+        pipeline=pipeline,
+        align=align,
+        temporal_filter=rs.temporal_filter(),
+        depth_scale=depth_sensor.get_depth_scale(),
+    )
 
-    depth_scale = depth_sensor.get_depth_scale()
 
-    print("Press S to capture, Q to quit.")
+def update_preview_frame(session, show_preview=True):
+    """
+    Read one aligned depth/color frame, optionally render the live preview,
+    and cache the latest frame on the session.
+    """
+    frames = session.pipeline.wait_for_frames()
+    frames = session.align.process(frames)
 
-    captured_depth = None
-    captured_color = None
-    captured_intrinsics = None
-    started = True
+    depth_frame = frames.get_depth_frame()
+    color_frame = frames.get_color_frame()
+    if not depth_frame or not color_frame:
+        return None
 
+    # Apply temporal filter BEFORE reading data arrays
+    depth_frame = session.temporal_filter.process(depth_frame)
+    depth = np.asanyarray(depth_frame.get_data())
+    color = np.asanyarray(color_frame.get_data())
+    intrinsics = depth_frame.profile.as_video_stream_profile().intrinsics
+
+    session.latest_frame = CapturedFrame(
+        depth=depth,
+        color=color,
+        intrinsics=intrinsics,
+        depth_scale=session.depth_scale,
+    )
+
+    if show_preview:
+        cv2.imshow("Live Preview", rotate_preview_image(color))
+
+    return session.latest_frame
+
+
+def clone_captured_frame(frame):
+    """Return an owned copy of a captured frame bundle."""
+    if frame is None:
+        return None
+
+    return CapturedFrame(
+        depth=frame.depth.copy(),
+        color=frame.color.copy(),
+        intrinsics=frame.intrinsics,
+        depth_scale=frame.depth_scale,
+    )
+
+
+def capture_current_frame(session, delay_s=0.0, show_preview=True):
+    """
+    Freeze the latest frame from the preview session.
+
+    If delay_s is provided, continue updating the preview until the delay
+    elapses so callers can capture slightly after a spoken confirmation.
+    """
+    end_time = time.monotonic() + max(0.0, delay_s)
+
+    while session.latest_frame is None or time.monotonic() < end_time:
+        frame = update_preview_frame(session, show_preview=show_preview)
+        if frame is None:
+            continue
+        if show_preview:
+            cv2.waitKey(1)
+
+    return clone_captured_frame(session.latest_frame)
+
+
+def close_preview_session(session):
+    """Stop the RealSense pipeline and close preview windows."""
     try:
-        while True:
-            frames = pipeline.wait_for_frames()
-            frames = align.process(frames)
-
-            depth_frame = frames.get_depth_frame()
-            # Apply temporal filter BEFORE reading data arrays
-            depth_frame = temporal_filter.process(depth_frame)
-
-            color_frame = frames.get_color_frame()
-            if not depth_frame or not color_frame:
-                continue
-
-            depth = np.asanyarray(depth_frame.get_data())
-            color = np.asanyarray(color_frame.get_data())
-
-            # Show live preview with optional display rotation.
-            # IMPORTANT: the rotation is applied to the PREVIEW COPY only.
-            # The raw arrays supplied to math must remain unrotated.
-            preview_color = color.copy()
-            if DISPLAY_ROTATION == 90:
-                preview_color = cv2.rotate(preview_color, cv2.ROTATE_90_CLOCKWISE)
-            elif DISPLAY_ROTATION == 180:
-                preview_color = cv2.rotate(preview_color, cv2.ROTATE_180)
-            elif DISPLAY_ROTATION == -90:
-                preview_color = cv2.rotate(
-                    preview_color, cv2.ROTATE_90_COUNTERCLOCKWISE
-                )
-
-            cv2.imshow("Live Preview", preview_color)
-            key = cv2.waitKey(1) & 0xFF
-
-            if key == ord("s"):
-                # Capture RAW, UNROTATED arrays for accurate 3-D math
-                captured_depth = depth.copy()
-                captured_color = color.copy()
-                captured_intrinsics = (
-                    depth_frame.profile.as_video_stream_profile().intrinsics
-                )
-                if verbose:
-                    print("Frame and intrinsics captured into memory.")
-                pipeline.stop()
-                started = False
-                cv2.destroyAllWindows()
-                break
-            elif key == ord("q"):
-                break
+        session.pipeline.stop()
     finally:
-        if started:
-            pipeline.stop()
         cv2.destroyAllWindows()
 
-    if captured_depth is None or captured_color is None:
+
+def wait_for_manual_capture(session, verbose=False):
+    """Preserve the current keyboard-driven preview loop."""
+    print("Press S to capture, Q to quit.")
+
+    while True:
+        frame = update_preview_frame(session, show_preview=True)
+        if frame is None:
+            continue
+
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord("s"):
+            captured_frame = capture_current_frame(session, delay_s=0.0)
+            if verbose:
+                print("Frame and intrinsics captured into memory.")
+            return captured_frame
+        if key == ord("q"):
+            return None
+
+
+# ==========================================
+# MAIN PIPELINE
+# ==========================================
+
+
+def analyze_captured_frame(
+    captured_frame,
+    debug_windows=False,
+    verbose=False,
+    save_og=False,
+    preview_cropped=False,
+):
+    """Run the existing AprilTag, crop, and measurement pipeline on a frame."""
+    if captured_frame is None:
         print("No frame captured. Exiting.")
         return
+
+    captured_depth = captured_frame.depth
+    captured_color = captured_frame.color
+    captured_intrinsics = captured_frame.intrinsics
+    depth_scale = captured_frame.depth_scale
 
     img = captured_color
     original_image_path = None
@@ -781,6 +855,31 @@ def run_pipeline(
         **metadata,
         "original_image_path": original_image_path,
     }
+
+
+def run_pipeline(
+    debug_windows=False, verbose=False, save_og=False, preview_cropped=False
+):
+    """Preserve the existing manual preview -> keyboard capture -> analysis flow."""
+    session = open_preview_session(verbose=verbose)
+    captured_frame = None
+
+    try:
+        captured_frame = wait_for_manual_capture(session, verbose=verbose)
+    finally:
+        close_preview_session(session)
+
+    if captured_frame is None:
+        print("No frame captured. Exiting.")
+        return
+
+    return analyze_captured_frame(
+        captured_frame,
+        debug_windows=debug_windows,
+        verbose=verbose,
+        save_og=save_og,
+        preview_cropped=preview_cropped,
+    )
 
 
 def main():

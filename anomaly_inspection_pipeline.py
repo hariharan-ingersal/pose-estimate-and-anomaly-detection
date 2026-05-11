@@ -11,10 +11,10 @@ from openai import OpenAI
 
 try:
     from .compare_defect_golden import run_difference_check
-    from .final import run_pipeline
+    from .pose_capture_pipeline import run_pipeline as run_camera_pipeline
 except ImportError:
     from compare_defect_golden import run_difference_check
-    from final import run_pipeline
+    from pose_capture_pipeline import run_pipeline as run_camera_pipeline
 
 
 ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
@@ -308,6 +308,62 @@ def request_anomaly_check(crop_path, verbose=False):
         return response.output_text.strip()
 
 
+def run_post_capture_pipeline(
+    capture_result,
+    verbose=False,
+    diff_json=False,
+    diff_preview=False,
+):
+    """
+    Run the OpenAI anomaly check and golden-image difference check for an
+    already-captured component result from pose_capture_pipeline.py.
+    """
+    if capture_result is None:
+        return None
+
+    if verbose:
+        print(f"Cropped image path: {capture_result['crop_path']}")
+
+    anomaly_result = request_anomaly_check(
+        capture_result["crop_path"],
+        verbose=verbose,
+    )
+    print(anomaly_result)
+    run_difference_check(
+        capture_result["crop_path"],
+        golden_path=DIFF_GOLDEN_PATH,
+        slots_path=DIFF_SLOTS_PATH,
+        as_json=diff_json,
+        no_preview=diff_preview,
+    )
+
+    return {
+        **capture_result,
+        "anomaly_result": anomaly_result,
+    }
+
+
+def run_inspection_pipeline(
+    verbose=False,
+    diff_json=False,
+    diff_preview=False,
+):
+    """
+    Preserve the current one-shot behavior: capture via pose_capture_pipeline.py, then run
+    anomaly and difference inspection on the saved crop.
+    """
+    capture_result = run_camera_pipeline(verbose=verbose)
+    if capture_result is None:
+        return None
+
+    return run_post_capture_pipeline(
+        capture_result,
+        verbose=verbose,
+        diff_json=diff_json,
+        diff_preview=diff_preview,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Run the camera pipeline and send the saved cropped image to OpenAI."
@@ -330,22 +386,13 @@ def main():
     )
     args = parser.parse_args()
 
-    result = run_pipeline(verbose=args.verbose)
+    result = run_inspection_pipeline(
+        verbose=args.verbose,
+        diff_json=args.diff_json,
+        diff_preview=args.diff_preview,
+    )
     if result is None:
         raise SystemExit(1)
-
-    if args.verbose:
-        print(f"Cropped image path: {result['crop_path']}")
-
-    anomaly_result = request_anomaly_check(result["crop_path"], verbose=args.verbose)
-    print(anomaly_result)
-    run_difference_check(
-        result["crop_path"],
-        golden_path=DIFF_GOLDEN_PATH,
-        slots_path=DIFF_SLOTS_PATH,
-        as_json=args.diff_json,
-        no_preview=args.diff_preview,
-    )
 
 
 if __name__ == "__main__":

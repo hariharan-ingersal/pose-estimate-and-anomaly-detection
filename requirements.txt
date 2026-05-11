@@ -1,0 +1,7 @@
+numpy
+opencv-python
+openai
+pyrealsense2
+sounddevice
+openwakeword
+vosk
